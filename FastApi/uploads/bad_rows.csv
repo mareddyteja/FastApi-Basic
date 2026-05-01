@@ -1,0 +1,6 @@
+name,email,department,salary,hire_date
+Alice Smith,alice@example.com,Eng,95000,2022-01-15
+Bad User,not-an-email,HR,70000,2021-06-01
+Neg Salary,neg@example.com,Finance,-100,2020-01-01
+Bad Date,bd@example.com,IT,60000,31-13-2099
+Alice Smith,alice@example.com,Eng,95000,2022-01-15
