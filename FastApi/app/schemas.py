@@ -1,14 +1,194 @@
 import re
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, Generic, List, Optional, TypeVar
 
+from fastapi import Query
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 # ── Reusable regex patterns ────────────────────────────────────────────────────
 _NAME_RE = re.compile(r"^[A-Za-z\s\-'\.]+$")
-# E.164-ish: optional +, digits, spaces, dashes, dots, parens (7–20 digits total)
 _PHONE_RE = re.compile(r"^\+?[\d\s\-().]{7,20}$")
 _ALLOWED_UPLOAD_EXTS = {".csv", ".xlsx", ".xls"}
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Standard error response envelope
+# ──────────────────────────────────────────────────────────────────────────────
+
+class ErrorDetail(BaseModel):
+    """A single validation / field-level error item."""
+    field: Optional[str] = Field(None, description="The field that caused the error, if applicable.")
+    message: str = Field(..., description="Human-readable error description.")
+    type: Optional[str] = Field(None, description="Error type code (e.g. 'value_error', 'missing').")
+
+
+class ErrorResponse(BaseModel):
+    """Uniform error envelope returned for every non-2xx response."""
+    status: int
+    error: str
+    message: str
+    details: List[ErrorDetail] = Field(default_factory=list)
+    request_id: Optional[str] = None
+    path: Optional[str] = None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Pagination & filter dependencies  (class-based so FastAPI maps query params)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class PaginationParams:
+    """
+    Dependency that provides page-based pagination.
+
+    Query params:  ``?page=1&page_size=50``
+    Exposes:  ``.skip``, ``.limit`` for SQLAlchemy offset/limit queries.
+    """
+    def __init__(
+        self,
+        page: int = Query(1, ge=1, description="Page number (1-indexed)."),
+        page_size: int = Query(50, ge=1, le=200, description="Items per page (1–200)."),
+    ):
+        self.page = page
+        self.page_size = page_size
+        self.skip = (page - 1) * page_size
+        self.limit = page_size
+
+
+class UserFilterParams:
+    """
+    Query-parameter filter set for ``GET /api/v1/users/``.
+
+    All text filters are **partial, case-insensitive** (SQL ``ILIKE``).
+    """
+    def __init__(
+        self,
+        name: Optional[str] = Query(
+            None, description="Filter by name (partial, case-insensitive)."
+        ),
+        email: Optional[str] = Query(
+            None, description="Filter by email (partial, case-insensitive)."
+        ),
+        is_active: Optional[bool] = Query(
+            None, description="Filter by account status (true = active, false = disabled)."
+        ),
+        created_after: Optional[datetime] = Query(
+            None, description="Return users created **after** this ISO-8601 datetime."
+        ),
+        created_before: Optional[datetime] = Query(
+            None, description="Return users created **before** this ISO-8601 datetime."
+        ),
+        sort_by: str = Query(
+            "id",
+            description="Field to sort by.",
+            pattern="^(id|name|email|is_active|created_at)$",
+        ),
+        sort_order: str = Query(
+            "asc",
+            description="Sort direction.",
+            pattern="^(asc|desc)$",
+        ),
+    ):
+        self.name = name
+        self.email = email
+        self.is_active = is_active
+        self.created_after = created_after
+        self.created_before = created_before
+        self.sort_by = sort_by
+        self.sort_order = sort_order
+
+
+class RecordFilterParams:
+    """
+    Query-parameter filter set for ``GET /api/v1/upload/records``.
+
+    All text filters are **partial, case-insensitive** (SQL ``ILIKE``).
+    ``hire_date_from`` / ``hire_date_to`` accept ``YYYY-MM-DD`` strings; because
+    the column stores ISO dates as text, lexicographic comparison is correct.
+    """
+    def __init__(
+        self,
+        source_file: Optional[str] = Query(
+            None, description="Exact source filename to filter by."
+        ),
+        name: Optional[str] = Query(
+            None, description="Filter by name (partial, case-insensitive)."
+        ),
+        email: Optional[str] = Query(
+            None, description="Filter by email (partial, case-insensitive)."
+        ),
+        department: Optional[str] = Query(
+            None, description="Filter by department (partial, case-insensitive)."
+        ),
+        hire_date_from: Optional[str] = Query(
+            None, description="Return records with hire_date ≥ this date (YYYY-MM-DD)."
+        ),
+        hire_date_to: Optional[str] = Query(
+            None, description="Return records with hire_date ≤ this date (YYYY-MM-DD)."
+        ),
+        sort_by: str = Query(
+            "id",
+            description="Field to sort by.",
+            pattern="^(id|name|email|department|hire_date|created_at)$",
+        ),
+        sort_order: str = Query(
+            "asc",
+            description="Sort direction.",
+            pattern="^(asc|desc)$",
+        ),
+    ):
+        self.source_file = source_file
+        self.name = name
+        self.email = email
+        self.department = department
+        self.hire_date_from = hire_date_from
+        self.hire_date_to = hire_date_to
+        self.sort_by = sort_by
+        self.sort_order = sort_order
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Paginated response envelope
+# ──────────────────────────────────────────────────────────────────────────────
+
+T = TypeVar("T")
+
+
+class PageMeta(BaseModel):
+    """Pagination metadata returned alongside every paginated list."""
+    total: int = Field(..., description="Total number of records matching the current filters.")
+    page: int = Field(..., description="Current page number (1-indexed).")
+    page_size: int = Field(..., description="Maximum items per page.")
+    pages: int = Field(..., description="Total number of pages.")
+    has_next: bool = Field(..., description="Whether a next page exists.")
+    has_prev: bool = Field(..., description="Whether a previous page exists.")
+
+
+class PaginatedResponse(BaseModel, Generic[T]):
+    """Generic paginated response wrapper."""
+    meta: PageMeta
+    items: List[T]
+
+
+# Concrete aliases used as FastAPI response_model (avoids Generic subscription issues)
+class PaginatedUsersResponse(PaginatedResponse["UserResponse"]):  # type: ignore[misc]
+    pass
+
+
+class PaginatedRecordsResponse(PaginatedResponse["UploadedRecordResponse"]):  # type: ignore[misc]
+    pass
+
+
+def make_page_meta(total: int, pagination: PaginationParams) -> PageMeta:
+    """Build a PageMeta object from a total count and pagination params."""
+    pages = max(1, (total + pagination.page_size - 1) // pagination.page_size)
+    return PageMeta(
+        total=total,
+        page=pagination.page,
+        page_size=pagination.page_size,
+        pages=pages,
+        has_next=pagination.page < pages,
+        has_prev=pagination.page > 1,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -46,8 +226,6 @@ class UserCreate(BaseModel):
         description="Optional phone number in E.164 or local format (7–20 digits).",
     )
     is_active: bool = Field(True, description="Whether the account is active.")
-
-    # ── Field validators ───────────────────────────────────────────────────────
 
     @field_validator("name")
     @classmethod
@@ -147,27 +325,11 @@ class UserResponse(BaseModel):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Pagination query params schema  (used as a Depends)
-# ──────────────────────────────────────────────────────────────────────────────
-
-class PaginationParams(BaseModel):
-    """Reusable pagination schema — validated query parameters."""
-
-    skip: int = Field(0, ge=0, description="Number of records to skip (offset).")
-    limit: int = Field(
-        50, ge=1, le=200, description="Maximum number of records to return (1–200)."
-    )
-
-
-# ──────────────────────────────────────────────────────────────────────────────
 # Upload / Bulk-record schemas
 # ──────────────────────────────────────────────────────────────────────────────
 
 class UploadRowSchema(BaseModel):
-    """
-    Row-level validation for each record in the uploaded CSV/Excel.
-    Applied before the row is written to the DB.
-    """
+    """Row-level validation for each record in the uploaded CSV/Excel."""
     name: str = Field(..., min_length=2, max_length=200)
     email: EmailStr
     department: str = Field(..., min_length=1, max_length=200)
@@ -177,9 +339,9 @@ class UploadRowSchema(BaseModel):
     @field_validator("name")
     @classmethod
     def name_letters_only(cls, v: str) -> str:
-        import re
+        import re as _re
         v = v.strip()
-        if not re.match(r"^[A-Za-z\s\-'\.]+$", v):
+        if not _re.match(r"^[A-Za-z\s\-'\.]+$", v):
             raise ValueError("Name may only contain letters, spaces, hyphens, apostrophes and dots.")
         return v
 
@@ -242,10 +404,7 @@ class FileUploadResponse(BaseModel):
     imported_rows: int = Field(..., ge=0)
     skipped_rows: int = Field(..., ge=0)
     message: str
-    validation_errors: List[RowValidationError] = Field(
-        default_factory=list,
-        description="Per-row validation failures for skipped rows.",
-    )
+    validation_errors: List[RowValidationError] = Field(default_factory=list)
     records: List[UploadedRecordResponse]
 
     @field_validator("filename")

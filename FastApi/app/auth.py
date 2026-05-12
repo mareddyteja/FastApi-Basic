@@ -22,7 +22,10 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
+from app.logger import get_logger
 from app.models import AdminUser, User
+
+logger = get_logger(__name__)
 
 # ── Password hashing ───────────────────────────────────────────────────────────
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -36,11 +39,14 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 # ──────────────────────────────────────────────────────────────────────────────
 
 def hash_password(plain: str) -> str:
+    logger.debug("Hashing a new password")
     return pwd_context.hash(plain)
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    result = pwd_context.verify(plain, hashed)
+    logger.debug(f"Password verification result: {'match' if result else 'mismatch'}")
+    return result
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -61,16 +67,26 @@ def create_access_token(
         expires_delta or timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     payload = {"sub": subject, "type": token_type, "exp": expire}
-    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    token = jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    logger.info(
+        f"Access token created  subject={subject!r}  type={token_type}"
+        f"  expires_at={expire.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+    )
+    return token
 
 
 def _decode_token(token: str) -> dict:
     """Decode and return the JWT payload, raising 401 on any failure."""
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM]
         )
-    except JWTError:
+        logger.debug(
+            f"Token decoded OK  sub={payload.get('sub')!r}  type={payload.get('type')}"
+        )
+        return payload
+    except JWTError as exc:
+        logger.warning(f"JWT decode failed: {exc}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials.",
@@ -89,6 +105,9 @@ def get_current_user(
     """FastAPI dependency: verifies a user Bearer token and returns the User."""
     payload = _decode_token(token)
     if payload.get("type") != "user":
+        logger.warning(
+            f"Token rejected: expected type='user', got type={payload.get('type')!r}"
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token is not a user token.",
@@ -96,12 +115,21 @@ def get_current_user(
         )
     email: str = payload.get("sub")
     user = db.query(User).filter(User.email == email).first()
-    if user is None or not user.is_active:
+    if user is None:
+        logger.warning(f"User not found for token subject: {email!r}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if not user.is_active:
+        logger.warning(f"Inactive user attempted access: {email!r}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    logger.debug(f"Authenticated user: {email!r}  id={user.id}")
     return user
 
 
@@ -116,6 +144,9 @@ def get_current_admin(
     """FastAPI dependency: verifies an admin Bearer token and returns the AdminUser."""
     payload = _decode_token(token)
     if payload.get("type") != "admin":
+        logger.warning(
+            f"Token rejected: expected type='admin', got type={payload.get('type')!r}"
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token is not an admin token.",
@@ -123,12 +154,21 @@ def get_current_admin(
         )
     username: str = payload.get("sub")
     admin = db.query(AdminUser).filter(AdminUser.username == username).first()
-    if admin is None or not admin.is_active:
+    if admin is None:
+        logger.warning(f"Admin not found for token subject: {username!r}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Admin not found or inactive.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if not admin.is_active:
+        logger.warning(f"Inactive admin attempted access: {username!r}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin not found or inactive.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    logger.debug(f"Authenticated admin: {username!r}  id={admin.id}")
     return admin
 
 
@@ -138,7 +178,11 @@ def get_current_admin(
 
 def seed_admin(db: Session) -> None:
     """Insert the default admin account if the table is empty."""
-    if db.query(AdminUser).count() == 0:
+    count = db.query(AdminUser).count()
+    if count == 0:
+        logger.info(
+            f"No admin found — seeding default admin: username={settings.ADMIN_USERNAME!r}"
+        )
         admin = AdminUser(
             username=settings.ADMIN_USERNAME,
             email=settings.ADMIN_EMAIL,
@@ -146,3 +190,6 @@ def seed_admin(db: Session) -> None:
         )
         db.add(admin)
         db.commit()
+        logger.info("Default admin seeded successfully")
+    else:
+        logger.debug(f"Admin seed skipped — {count} admin(s) already exist")
